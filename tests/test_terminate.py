@@ -458,3 +458,25 @@ def test_split_licenses_keeps_a_sku_that_is_both_direct_and_inherited_as_direct(
         ],
     }
     assert provision.split_licenses(user) == (["a"], [])
+
+
+def test_convert_shared_flags_group_licenses_that_stay_with_kept_memberships(wire, monkeypatch, capsys):
+    wire(FakeGraph(make_user(licenses=("sku-direct",), inherited=("sku-via-group",)), [STAFF]))
+    monkeypatch.setattr(provision, "convert_mailbox_shared", lambda upn: None)
+
+    # Exit 1: a paid seat is still consumed and someone has to decide on it.
+    assert provision.main(["terminate", "manager619", "--yes", "--convert-shared"]) == 1
+
+    captured = capsys.readouterr()
+    assert "1 group-assigned stay with the kept memberships" in captured.out
+    assert "1 group-assigned license(s) still assigned" in captured.err
+
+
+def test_a_dry_run_speaks_of_kept_group_licenses_in_the_conditional(wire, capsys):
+    wire(FakeGraph(make_user(licenses=("sku-direct",), inherited=("sku-via-group",)), [STAFF]))
+
+    assert provision.main(["terminate", "manager619", "--dry-run", "--convert-shared"]) == 0
+
+    out = capsys.readouterr().out
+    assert "[dry-run] 1 group-assigned license(s) would stay assigned" in out
+    assert "still assigned" not in out

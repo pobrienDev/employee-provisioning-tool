@@ -173,3 +173,19 @@ def test_a_failed_alias_check_warns_once_and_falls_back_to_the_upn_check(capsys)
     assert pick_upn(fake, hire("John", "Smith"), CONFIG) == "josmith@d.com"
     out = capsys.readouterr().out
     assert out.count("warning: could not check whether") == 1
+
+
+def test_the_accounts_own_alias_is_in_place_not_a_collision():
+    from provision import pick_address
+
+    class Aliased:
+        def get_user(self, upn, select):
+            return None
+
+        def address_holder(self, local, domain):
+            return "Property Manager at Elm Court, manager536@d.com" if local == "tsmith" else None
+
+    tom = hire("Tom", "Smith")
+    assert pick_address(Aliased(), tom, CONFIG, own="Manager536@d.com") == ("tsmith@d.com", True)
+    # For anyone else that alias is taken.
+    assert pick_address(Aliased(), tom, CONFIG) == ("tosmith@d.com", False)

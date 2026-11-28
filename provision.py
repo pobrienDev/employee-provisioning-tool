@@ -220,11 +220,14 @@ def get_user_with_sign_in(client, upn, fields=USER_FIELDS):
     (AuditLog.Read.All and an Entra ID P1 license); the plain fields
     otherwise. None when no such account exists."""
     try:
-        return client.get_user(upn, fields + ",signInActivity")
+        user = client.get_user(upn, fields + ",signInActivity")
     except GraphError as exc:
         if exc.status not in (400, 403):
             raise
-        return client.get_user(upn, fields)
+        user = None
+    # A miss is re-asked without signInActivity before it counts as "no such
+    # account": that property keyed by UPN can itself come back as a 404.
+    return user or client.get_user(upn, fields)
 
 
 SIGN_IN_KINDS = (
@@ -500,7 +503,17 @@ def recent_account_for(client, hire):
 
 
 def pick_upn(client, hire, config):
+    """Find the first available UPN for the hire's name (see pick_address)."""
+    return pick_address(client, hire, config)[0]
+
+
+def pick_address(client, hire, config, own=None):
     """Find the first available UPN for the hire's name.
+
+    Returns (address, already_own). `own` is the UPN of the account being
+    provisioned, for the alias suggestion: an address that account itself
+    already holds as an alias is the answer, not a collision, and comes
+    back with already_own set.
 
     Tries first initial + last name, then two letters of the first name,
     three, and so on through the full first name; falls back to numbered
@@ -544,10 +557,13 @@ def pick_upn(client, hire, config):
                 )
                 alias_check = False
                 holder = None
+            # address_holder labels a user as "displayName, userPrincipalName".
+            if holder and own and holder.lower().endswith(f", {own.lower()}"):
+                return upn, True
             if holder:
                 print(f"  {upn} taken as an email address ({holder}) — trying next")
                 continue
-        return upn
+        return upn, False
     raise ProvisionError("no available UPN found after trying every variant — pass --upn")
 
 
@@ -592,8 +608,9 @@ def choose_license(client, config, hire, held=()):
 
     `held` is the skuIds the account already carries (a reused role account
     that was only disabled keeps its license). One of them in the hire's
-    chain means nothing to assign; one outside the chain is reported rather
-    than doubled, since a second SKU is a second paid seat.
+    chain means nothing to assign; one that another chain names is reported
+    rather than doubled, since a second SKU is a second paid seat; one that
+    no chain names (a free add-on, say) doesn't block the pick but is noted.
 
     Returns (sku_id, label, notes, problem): sku_id is None when nothing
     should be assigned, notes are act()-ready lines explaining the choice,
@@ -643,10 +660,17 @@ def choose_license(client, config, hire, held=()):
 
     notes = []
     if held_ids:
-        chain_ids = {
-            str(by_key[str(entry).lower()].get("skuId", "")).lower()
-            for entry in chain if str(entry).lower() in by_key
-        }
+        def ids_of(entries):
+            return {
+                str(by_key[str(entry).lower()].get("skuId", "")).lower()
+                for entry in entries or [] if str(entry).lower() in by_key
+            }
+
+        chain_ids = ids_of(chain)
+        every_chain = ids_of(
+            entry for key in ("corporate", "maintenance", "default")
+            for entry in licensing.get(key) or []
+        )
         kept = sorted(part_of(sku_id) for sku_id in held_ids & chain_ids)
         if kept:
             notes.append(
@@ -654,14 +678,28 @@ def choose_license(client, config, hire, held=()):
                 f"(in the licensing.{which} chain)"
             )
             return None, None, notes, None
-        holding = ", ".join(sorted(part_of(sku_id) for sku_id in held_ids))
-        problem = (
-            f"license not assigned — the account already holds {holding}, which "
-            f"isn't in the licensing.{which} chain "
-            f"({', '.join(str(entry) for entry in chain)}); swap it in the admin "
-            "center (or remove it and re-run) rather than paying for two seats"
+        # Only a SKU that some licensing chain names is a rival for the seat.
+        # A free add-on the account happens to carry (Power Automate Free,
+        # say) is no reason to leave the hire without a mailbox license.
+        rivals = held_ids & every_chain
+        if rivals:
+            holding = ", ".join(sorted(part_of(sku_id) for sku_id in rivals))
+            problem = (
+                f"license not assigned — the account already holds {holding}, which "
+                f"isn't in the licensing.{which} chain "
+                f"({', '.join(str(entry) for entry in chain)}); swap it in the admin "
+                "center (or remove it and re-run) rather than paying for two seats"
+            )
+            return None, None, notes, problem
+        # Nothing here blocks the assignment, but it is named: if one of
+        # these is a paid SKU the config never mentions, the operator sees
+        # it rather than finding a second seat on the invoice.
+        notes.append(
+            "note — the account also holds "
+            + ", ".join(sorted(part_of(sku_id) for sku_id in held_ids - every_chain))
+            + ", which no licensing chain names; left in place — remove it in "
+            "the admin center if it is a paid seat"
         )
-        return None, None, notes, problem
 
     for entry in chain:
         sku = by_key.get(str(entry).lower())
@@ -902,7 +940,7 @@ def review_memberships(client, user_id, hire, config):
     be intended), and an inherited directory role counts as an issue.
     Returns the issues.
     """
-    expected = set(groups_for(hire, config))
+    expected = {str(group_id).lower() for group_id in groups_for(hire, config)}
     try:
         groups = client.get_member_groups(user_id)
         roles = client.get_member_roles(user_id)
@@ -911,7 +949,7 @@ def review_memberships(client, user_id, hire, config):
         act(msg)
         return [msg]
 
-    extras = [g for g in groups if g.get("id") not in expected]
+    extras = [g for g in groups if str(g.get("id")).lower() not in expected]
     if extras:
         act(
             f"review — {len(extras)} membership(s) kept from the previous holder "
@@ -949,8 +987,11 @@ def role_alias_note(client, hire, config, upn):
     if role_number(upn.split("@", 1)[0], config) is None:
         return
     try:
-        alias = pick_upn(client, hire, config)
+        alias, in_place = pick_address(client, hire, config, own=upn)
     except ProvisionError:
+        return
+    if in_place:
+        act(f"email alias {alias} is already in place for {upn}")
         return
     act(
         f"manual step — add {alias} as an email alias for {upn} "
@@ -1243,8 +1284,6 @@ def email_draft(hire, display_name, upn, password, config=None, open_draft=False
                 )
             if web_link:
                 print(f"  open it directly: {web_link}")
-            if password is None:
-                print("  (dry run — the draft's password is a placeholder, not a real credential)")
 
 
 def cmd_list_users(args):
@@ -1441,7 +1480,8 @@ def cmd_reuse(args):
     print_user(user, last_sign_in(user))
     print(
         "  plan: reset the password, revoke sessions, wipe registered MFA methods, "
-        f"rename to {display_name}, enable the account, then license and groups"
+        f"rename to {display_name}, enable the account (only if the MFA wipe "
+        "completes), then license and groups"
     )
     concerns = reuse_concerns(upn, user, hire, config)
     for concern in concerns:
@@ -1495,9 +1535,11 @@ def cmd_reuse(args):
     # still locked out — once it is enabled, any method still registered
     # would answer the new hire's MFA prompts on the old holder's phone.
     issues = reset_mfa(client, user["id"], dry)
+    # Anything left registered keeps the account from being enabled by this
+    # run: the rename and the rest still happen, accountEnabled is not sent.
+    mfa_cleared = not issues
 
     changes = {
-        "accountEnabled": True,
         "displayName": display_name,
         "givenName": hire["first_name"],
         "surname": hire["last_name"],
@@ -1512,14 +1554,38 @@ def cmd_reuse(args):
         changes["officeLocation"] = hire["property_name"]
     if property_numbers(hire.get("property_number")):
         changes["department"] = property_label(hire["property_number"])
+    if mfa_cleared:
+        changes["accountEnabled"] = True
     if dry:
         act(
             f"[dry-run] would rename to {display_name}, stamp title, office and "
-            "department, and enable the account"
+            "department, and "
+            + ("enable the account" if mfa_cleared
+               else "NOT enable the account (the MFA wipe above would be incomplete)")
         )
     else:
         client.update_user(user["id"], changes)
-        act(f"now: {display_name} — renamed and enabled")
+        if mfa_cleared:
+            act(f"now: {display_name} — renamed and enabled")
+        else:
+            if user.get("accountEnabled"):
+                # It was enabled coming in (--force) and nothing here turned
+                # it off: say so, since "not enabled" would be false comfort.
+                msg = (
+                    "account is STILL ENABLED with the previous holder's MFA methods "
+                    "registered — the MFA wipe above was incomplete; disable the "
+                    "account or clear the methods now (admin center → user → "
+                    "Authentication methods), then re-run reuse"
+                )
+            else:
+                msg = (
+                    "account not enabled — the MFA wipe above was incomplete; clear the "
+                    "previous holder's methods (admin center → user → Authentication "
+                    "methods), then re-run reuse or enable the account by hand"
+                )
+            act(f"now: {display_name} — renamed")
+            act(msg)
+            issues.append(msg)
         print("  mailbox history stays with the role account.")
 
     issues += provision_extras(
@@ -1529,10 +1595,18 @@ def cmd_reuse(args):
     issues += review_memberships(client, user["id"], hire, config)
     role_alias_note(client, hire, config, upn)
     checklist(hire)
-    email_draft(
-        hire, f"{hire['first_name']} {hire['last_name']}", upn, password,
-        config=config, open_draft=args.open_draft, dry=dry,
-    )
+    if dry or mfa_cleared:
+        email_draft(
+            hire, f"{hire['first_name']} {hire['last_name']}", upn, password,
+            config=config, open_draft=args.open_draft, dry=dry,
+        )
+    else:
+        # The hire can't use the account yet, so nothing goes on the
+        # clipboard or into Drafts for someone to send by habit.
+        act(
+            "login-info email not drafted — the handover isn't finished; re-run "
+            "reuse once the MFA methods are cleared (it sets a fresh password)"
+        )
     if issues:
         raise ProvisionError("completed with issues: " + "; ".join(issues))
 
@@ -1643,19 +1717,23 @@ def join_distribution_lists(upn, dls):
         return (
             f"try {{ Add-DistributionGroupMember -Identity {ps_quote(gid)} "
             f"-Member {quoted_upn} -ErrorAction Stop; "
-            f"Add-Content -Path {quoted_path} -Value {ps_quote(f'JOINED {gid}')} }} "
+            f"Add-Content -Path {quoted_path} -Value {ps_quote(f'JOINED {gid}')} -Encoding utf8 }} "
             # Exchange gives no error code here; its English message text
             # is the only way to tell "already a member" from a failure.
             f"catch {{ if (\"$_\" -match 'already a member') "
-            f"{{ Add-Content -Path {quoted_path} -Value {ps_quote(f'JOINED {gid}')} }} else "
-            f"{{ Add-Content -Path {quoted_path} -Value ({ps_quote(f'FAILED {gid} ')} + $_) }} }}"
+            f"{{ Add-Content -Path {quoted_path} -Value {ps_quote(f'JOINED {gid}')} -Encoding utf8 }} else "
+            f"{{ Add-Content -Path {quoted_path} -Value ({ps_quote(f'FAILED {gid} ')} + $_) -Encoding utf8 }} }}"
         )
 
     body = "; ".join(clause(gid) for gid, _ in dls)
     try:
         result = exchange_shell(body)
         try:
-            out = Path(results_path).read_text(encoding="utf-8")
+            # Windows PowerShell 5.1 writes ANSI unless told otherwise, and
+            # with -Encoding utf8 it may lead with a BOM (utf-8-sig drops it).
+            # An Exchange error message in another code page must not hide
+            # the JOINED/FAILED markers, so undecodable bytes are replaced.
+            out = Path(results_path).read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             out = ""
     finally:
@@ -1851,11 +1929,28 @@ def cmd_terminate(args):
         return group.get("displayName") or group["id"]
 
     def inherited_note():
-        if inherited:
+        """Group-assigned licenses. Returns the follow-ups still open."""
+        if not inherited:
+            return []
+        if keep_groups and dry:
             act(
-                f"{len(inherited)} group-assigned license(s) not removed directly — "
-                "they follow the group membership(s) that grant them"
+                f"[dry-run] {len(inherited)} group-assigned license(s) would stay "
+                "assigned — the group membership(s) that grant them are kept"
             )
+            return []
+        if keep_groups:
+            msg = (
+                f"{len(inherited)} group-assigned license(s) still assigned — the "
+                "group membership(s) that grant them were kept; remove the account "
+                "from the licensing group if the seat should be freed"
+            )
+            act(msg)
+            return [msg]
+        act(
+            f"{len(inherited)} group-assigned license(s) not removed directly — "
+            "they follow the group membership(s) that grant them"
+        )
+        return []
 
     def exchange_notes():
         """Memberships the tool can't end itself. Returns the follow-ups
@@ -1927,7 +2022,11 @@ def cmd_terminate(args):
         f"  plan: disable account, revoke sessions,"
         f"{' convert the mailbox to shared,' if args.convert_shared else ''} "
         f"{group_plan}, remove {len(licenses)} license(s)"
-        + (f" ({len(inherited)} group-assigned follow the memberships)" if inherited else "")
+        + (
+            f" ({len(inherited)} group-assigned "
+            f"{'stay with the kept memberships' if keep_groups else 'follow the memberships'})"
+            if inherited else ""
+        )
     )
     if not args.yes:
         # The documented preview path, not a failure: exit 0 and no error
@@ -1983,7 +2082,7 @@ def cmd_terminate(args):
         msg = "licenses kept — convert the mailbox first, then remove them"
         act(msg)
         issues.append(msg)
-    inherited_note()
+    issues += inherited_note()
 
     if not args.convert_shared:
         print("  manual step if mail must be retained: convert the mailbox to shared (Exchange admin center)")

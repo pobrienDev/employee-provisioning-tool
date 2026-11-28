@@ -271,3 +271,24 @@ def test_convert_shared_quotes_the_upn_the_same_way(exchange):
     provision.convert_mailbox_shared(f"d{CURLY}angelo@example.com")
 
     assert f"Set-Mailbox -Identity 'd{CURLY}{CURLY}angelo@example.com' -Type Shared" in scripts[0]
+
+
+def test_results_are_written_as_utf8_and_a_stray_byte_does_not_hide_them(exchange, capsys):
+    def ansi_session(body):
+        assert body.count("-Encoding utf8") == 3 * 2   # three writes per list
+        path = re.search(r"Add-Content -Path '((?:[^']|'')*)'", body).group(1).replace("''", "'")
+        # One list joined; the other failed with a message in cp1252, not UTF-8.
+        Path(path).write_bytes(
+            b"JOINED allstaff@example.com\r\nFAILED o'brien-team@example.com acc\xe8s refus\xe9"
+        )
+        return SimpleNamespace(returncode=0)
+
+    exchange(ansi_session)
+
+    issues = provision.join_distribution_lists(UPN, [PLAIN, APOSTROPHE])
+
+    # The join that worked is still recognised; only the real failure is reported.
+    assert len(issues) == 1 and issues[0].startswith("could not add to O'Brien Team:")
+    out = capsys.readouterr().out
+    assert "added to distribution list: All Staff" in out
+    assert "distribution list joins failed" not in out

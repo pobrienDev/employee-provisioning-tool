@@ -780,3 +780,27 @@ def test_a_non_json_poll_response_is_a_graph_error(delegated, sleeps):
 
     with pytest.raises(GraphError, match="unexpected response"):
         delegated._get_token()
+
+
+# --- review follow-ups ------------------------------------------------------------
+
+def test_an_attachment_post_is_not_resent_after_a_gateway_timeout(sleeps):
+    client = make_client([FakeResponse(504)])
+
+    with pytest.raises(GraphError, match="not retried"):
+        client.add_attachment("msg-1", {"name": "a.pdf"})
+
+    assert sleeps == []
+    assert len(client.session.requests) == 1
+
+
+def test_the_legacy_cache_survives_a_failed_write_of_the_new_one(token_paths, capsys):
+    new, legacy = token_paths
+    legacy.write_text('{"refresh_token": "old"}', encoding="utf-8")
+    new.parent.write_text("a file where the folder should be", encoding="utf-8")
+    client = DelegatedGraphClient("tenant-id", "client-id", None)
+
+    client._store({"access_token": "a", "expires_in": 3600, "refresh_token": "fresh"})
+
+    assert legacy.exists()
+    assert "could not cache the sign-in" in capsys.readouterr().out

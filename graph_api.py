@@ -284,10 +284,14 @@ class GraphClient:
         return self._request("POST", "/me/messages", idempotent=False, json=payload).json()
 
     def add_attachment(self, message_id, payload):
-        """Attach a file under 3 MB to a draft message (delegated only)."""
+        """Attach a file under 3 MB to a draft message (delegated only).
+
+        Not resent after a 503/504 or a dropped connection: the file may
+        already be on the draft, and a retry would attach it twice.
+        """
         self._request(
             "POST", f"/me/messages/{quote(message_id, safe='')}/attachments",
-            json=payload,
+            idempotent=False, json=payload,
         )
 
     def add_file_attachment(self, message_id, name, data, content_type=None,
@@ -590,12 +594,18 @@ class DelegatedGraphClient(GraphClient):
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     handle.write(json.dumps({"refresh_token": payload["refresh_token"]}))
                 os.chmod(TOKEN_CACHE, 0o600)
-            except OSError:
-                pass  # no cache just means the prompt comes back sooner
-            try:
-                LEGACY_TOKEN_CACHE.unlink()   # a copy in the repo folder is the exposure
-            except OSError:
-                pass
+            except OSError as exc:
+                # No cache just means the prompt comes back sooner — but say
+                # why, and leave any legacy copy alone: it is the only one.
+                print(
+                    f"  (could not cache the sign-in under {TOKEN_CACHE.parent}: "
+                    f"{exc} — expect the sign-in prompt again next run)"
+                )
+            else:
+                try:
+                    LEGACY_TOKEN_CACHE.unlink()   # a copy in the repo folder is the exposure
+                except OSError:
+                    pass
 
     def _redeem(self, data):
         """Try a token grant; True on success, False to fall back to sign-in."""

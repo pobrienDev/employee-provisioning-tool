@@ -278,10 +278,15 @@ def test_missing_mfa_permission_is_reported_and_exits_1(wire, capsys, tmp_path):
 
     assert provision.main(["reuse", "--yes"]) == 1
 
-    # The handover itself still happens; what must not happen is a clean
-    # exit 0 while the previous holder's phone can still answer MFA prompts.
+    # The rename still happens; what must not happen is an account enabled
+    # while the previous holder's phone can still answer MFA prompts.
     assert [call[0] for call in client.writes] == ["update_user", "revoke_sessions", "update_user"]
-    err = capsys.readouterr().err
+    assert "accountEnabled" not in client.writes[-1][2]
+    captured = capsys.readouterr()
+    err = captured.err
+    assert "account not enabled" in err
+    # No login email for an account the hire can't use yet.
+    assert "login-info email not drafted" in captured.out
     assert "completed with issues" in err
     assert "mfa not reset" in err and "UserAuthenticationMethod.ReadWrite.All" in err
     assert "mfa not reset" in audit_text(tmp_path)
@@ -424,9 +429,12 @@ def test_an_auth_method_lookup_error_is_an_issue_not_an_abort(wire, capsys):
 
     assert provision.main(["reuse", "--yes"]) == 1
 
-    # The rename/enable still happened and the summary still printed.
-    assert client.writes[-1][2]["accountEnabled"] is True
+    # The rename still happened and the summary still printed — but with
+    # the MFA state unknown, the account is not enabled.
+    assert client.writes[-1][2]["displayName"] == "Property Manager at Elm Court"
+    assert "accountEnabled" not in client.writes[-1][2]
     err = capsys.readouterr().err
+    assert "account not enabled" in err
     assert "could not read the account's authentication methods" in err
 
 
@@ -498,15 +506,26 @@ def test_a_license_already_in_the_chain_is_kept_not_doubled(wire, monkeypatch, c
     assert "license kept — the account already holds STANDARDPACK" in capsys.readouterr().out
 
 
-def test_a_license_outside_the_chain_is_reported_not_stacked(wire, monkeypatch, capsys):
-    with_chain(monkeypatch, "SPB")
-    client = wire(FakeGraph(licensed_user("sku-visio"), skus=SKUS))
+def test_a_license_from_another_chain_is_reported_not_stacked(wire, monkeypatch, capsys):
+    config = dict(CONFIG, licensing={"default": ["SPB"], "maintenance": ["STANDARDPACK"]})
+    monkeypatch.setattr(provision, "load_config", lambda: config)
+    client = wire(FakeGraph(licensed_user("sku-e1"), skus=SKUS))
 
     assert provision.main(["reuse", "--yes"]) == 1
 
     assert not [call for call in client.writes if call[0] == "assign_license"]
     err = capsys.readouterr().err
-    assert "already holds VISIOCLIENT, which isn't in the licensing.default chain" in err
+    assert "already holds STANDARDPACK, which isn't in the licensing.default chain" in err
+
+
+def test_a_held_sku_no_chain_names_does_not_block_the_license(wire, monkeypatch):
+    # A free add-on (no licensing chain mentions it) is not a rival seat.
+    with_chain(monkeypatch, "SPB")
+    client = wire(FakeGraph(licensed_user("sku-visio"), skus=SKUS))
+
+    assert provision.main(["reuse", "--yes"]) == 0
+
+    assert ("assign_license", USER_ID, "sku-spb") in client.writes
 
 
 def test_an_unlicensed_account_gets_the_chain_pick(wire, monkeypatch):
@@ -541,3 +560,58 @@ def test_reuse_stamps_title_office_and_department_like_new(wire):
     assert changes["department"] == "619"
     assert changes["givenName"] == "Taylor" and changes["surname"] == "Example"
     assert changes["usageLocation"] == "US"
+
+
+# --- review follow-ups ------------------------------------------------------------
+
+def test_a_miss_on_the_sign_in_lookup_is_asked_again_without_it(wire, capsys):
+    class NotFoundWithSignIn(FakeGraph):
+        def get_user(self, upn_or_id, select):
+            self.calls.append(("get_user", upn_or_id))
+            return None if "signInActivity" in select else self.user
+
+    wire(NotFoundWithSignIn(make_user()))
+
+    assert provision.main(["reuse"]) == 0
+
+    assert f"Reusing {UPN}" in capsys.readouterr().out
+
+
+def test_group_ids_match_whatever_their_case(wire, monkeypatch, capsys):
+    shouted = "ABCDEF00-0000-0000-0000-00000000000A"
+    config = dict(CONFIG, groups={"titles": {"Property Manager": [shouted]}})
+    monkeypatch.setattr(provision, "load_config", lambda: config)
+    member = dict(SITE_STAFF, id=shouted.lower())
+    wire(FakeGraph(make_user(), group_lookup={shouted: member}, groups=[member]))
+
+    assert provision.main(["reuse", "--yes"]) == 0
+
+    assert "kept from the previous holder" not in capsys.readouterr().out
+
+
+def test_an_enabled_account_with_unwiped_mfa_is_called_still_enabled(wire, capsys):
+    client = wire(FakeGraph(make_user(enabled=True), deny_methods=True))
+
+    assert provision.main(["reuse", "--yes", "--force"]) == 1
+
+    assert "accountEnabled" not in client.writes[-1][2]
+    err = capsys.readouterr().err
+    assert "STILL ENABLED" in err and "account not enabled" not in err
+
+
+def test_other_held_skus_are_named_when_a_license_is_assigned(wire, monkeypatch, capsys):
+    with_chain(monkeypatch, "SPB")
+    wire(FakeGraph(licensed_user("sku-visio"), skus=SKUS))
+
+    assert provision.main(["reuse", "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    assert "also holds VISIOCLIENT, which no licensing chain names" in out
+
+
+def test_the_plan_says_the_enable_depends_on_the_mfa_wipe(wire, capsys):
+    wire(FakeGraph(make_user()))
+
+    assert provision.main(["reuse"]) == 0
+
+    assert "enable the account (only if the MFA wipe completes)" in capsys.readouterr().out
