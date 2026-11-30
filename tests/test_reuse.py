@@ -254,7 +254,7 @@ def test_force_overrides_the_guard(wire):
 
 def test_sign_in_activity_degrades_when_not_readable(wire):
     """Without AuditLog.Read.All the signInActivity select is refused;
-    the lookup must fall back to the plain fields rather than fail."""
+    the account must still come back from the plain lookup."""
 
     class NoSignIn(FakeGraph):
         def get_user(self, upn_or_id, select):
@@ -267,8 +267,45 @@ def test_sign_in_activity_degrades_when_not_readable(wire):
 
     assert provision.main(["reuse", "--yes"]) == 0
 
-    selects = [call[2] for call in client.calls if call[0] == "get_user"]
-    assert "signInActivity" in selects[0] and "signInActivity" not in selects[1]
+    lookups = [call for call in client.calls if call[0] == "get_user"]
+    # Found by UPN with the plain fields; the activity is a second, optional ask.
+    assert lookups[0][1] == UPN and "signInActivity" not in lookups[0][2]
+    assert lookups[1][1] == USER_ID and "signInActivity" in lookups[1][2]
+
+
+def test_sign_in_activity_is_read_by_object_id_not_by_upn(wire, capsys):
+    """Graph refuses a signInActivity select keyed by UPN (a 400 in the
+    real tenant) and answers it keyed by object ID, so the preview must ask
+    by ID or it never shows when the account was last used."""
+
+    class ByIdOnly(FakeGraph):
+        def get_user(self, upn_or_id, select):
+            self.calls.append(("get_user", upn_or_id, select))
+            if "signInActivity" not in select:
+                return dict(self.user)
+            if upn_or_id != USER_ID:
+                raise GraphError("Graph API error (400) — Request_BadRequest", status=400)
+            return {"id": USER_ID, "signInActivity": {"lastSignInDateTime": "2026-11-29T08:00:00Z"}}
+
+    client = wire(ByIdOnly(make_user(enabled=True)))
+
+    assert provision.main(["reuse"]) == 0   # preview only
+
+    out = capsys.readouterr().out
+    assert "last sign-in: 2026-11-29T08:00:00Z (interactive)" in out
+    # ...and the enabled-account warning carries it, which is what stops a
+    # handover of an account someone used this week.
+    assert "someone may still be using it (last sign-in 2026-11-29T08:00:00Z (interactive))" in out
+    assert all(call[1] == USER_ID for call in client.calls if "signInActivity" in call[2])
+
+
+def test_an_unknown_account_is_not_asked_for_sign_in_activity(wire, capsys):
+    client = wire(FakeGraph(user=None))
+
+    assert provision.main(["reuse", "--yes"]) == 1
+
+    assert [call[0] for call in client.calls] == ["get_user"]
+    assert "not found" in capsys.readouterr().err
 
 
 # --- the MFA wipe must never fail quietly -------------------------------------

@@ -218,16 +218,27 @@ def print_user(user, last_sign_in=None):
 def get_user_with_sign_in(client, upn, fields=USER_FIELDS):
     """One user plus signInActivity when the tenant allows reading it
     (AuditLog.Read.All and an Entra ID P1 license); the plain fields
-    otherwise. None when no such account exists."""
+    otherwise. None when no such account exists.
+
+    Two requests on purpose. Graph answers a signInActivity select only
+    when the user is addressed by object ID — keyed by UPN it is refused
+    (a 400, or a 404 that would read as "no such account"). So the account
+    is found by UPN first, and its sign-in activity is then read by the ID
+    that lookup returned. Without the activity the account still comes
+    back; only the last-sign-in line is missing.
+    """
+    user = client.get_user(upn, fields)
+    if not user:
+        return None
     try:
-        user = client.get_user(upn, fields + ",signInActivity")
+        activity = client.get_user(user["id"], "id,signInActivity")
     except GraphError as exc:
         if exc.status not in (400, 403):
             raise
-        user = None
-    # A miss is re-asked without signInActivity before it counts as "no such
-    # account": that property keyed by UPN can itself come back as a 404.
-    return user or client.get_user(upn, fields)
+        activity = None
+    if activity and activity.get("signInActivity"):
+        user = dict(user, signInActivity=activity["signInActivity"])
+    return user
 
 
 SIGN_IN_KINDS = (
@@ -2090,7 +2101,25 @@ def cmd_terminate(args):
         raise ProvisionError("offboarding finished with issues — " + "; ".join(issues))
 
 
+def harden_output():
+    """Make printing unable to crash a run.
+
+    On Windows, output that is piped or redirected is encoded with the ANSI
+    code page, which has no arrow, no L-with-stroke, and so on. A message
+    or a display name with such a character would raise UnicodeEncodeError
+    in the middle of a run — after an account was changed, before the rest
+    was done. With errors="replace" the character prints as "?" instead.
+    A real console is unaffected: it prints everything either way.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass   # a replaced stream without reconfigure(): leave it be
+
+
 def main(argv=None):
+    harden_output()
     parser = argparse.ArgumentParser(
         prog="provision",
         description="Automate Entra ID account provisioning via Microsoft Graph.",
