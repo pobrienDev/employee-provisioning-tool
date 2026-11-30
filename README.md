@@ -121,7 +121,7 @@ one reviewed command.
    tenant with no licenses and the step is skipped) — and the property
    number → group ID mappings.
 
-Optional permissions unlock extras:
+Further permissions — two are required for `reuse`, the rest unlock extras:
 
 - `User-PasswordProfile.ReadWrite.All` **plus the User Administrator
   directory role** — required for the password reset in `reuse`. App-only
@@ -143,12 +143,16 @@ Optional permissions unlock extras:
   and their IDs, and lets rule-based `licensing` check free seats live (the
   reference's least-privileged permission for `subscribedSkus`;
   `Organization.Read.All` also works but reads far more).
-- `UserAuthenticationMethod.ReadWrite.All` — lets `reuse` remove the
-  previous holder's registered MFA methods (phone, Authenticator, security
-  keys, passkeys, QR-code PIN, external MFA) so the new hire enrolls fresh;
-  without it the run still completes but reports the un-wiped methods as an
-  issue and exits 1, since the old holder's phone would otherwise answer the
-  new hire's MFA prompts.
+- `UserAuthenticationMethod.ReadWrite.All` — **required for `reuse`**, like
+  the password permission above. It lets `reuse` remove the previous
+  holder's registered MFA methods (phone, Authenticator, security keys,
+  passkeys, QR-code PIN, external MFA) so the new hire enrolls fresh.
+  `reuse` only enables an account once that wipe is complete: without the
+  permission — or when any method can't be removed — the run still renames,
+  licenses and groups the account, but leaves it not enabled, drafts no
+  login email, reports the un-wiped methods as an issue and exits 1, since
+  the old holder's phone would otherwise answer the new hire's MFA prompts.
+  Clear the methods in the admin center and re-run `reuse` to finish.
 - **Delegated** `Mail.ReadWrite` plus "Allow public client flows" (on the
   app registration's Authentication page) — unlocks `--open-draft` and
   `capture-signature`, which sign in as the operator (device-code prompt)
@@ -212,7 +216,8 @@ was created in the last week; finish the hire with `reuse --upn <that upn>
 groups, and prints the email draft exactly as `new` would have. `reuse` locks the departed
 employee out first — password reset, then session revocation — then wipes
 their registered MFA methods so the new hire enrolls their own, before
-renaming and re-enabling the account. Like `terminate`, it changes nothing
+renaming and re-enabling the account (if any method could not be removed,
+the account is renamed but left as it was, not enabled). Like `terminate`, it changes nothing
 without `--yes`: on its own it prints the account it would take over (whose
 name is on it, enabled or disabled, last sign-in) and the plan. Because a
 mistyped UPN would lock a working employee out, it also refuses — unless
